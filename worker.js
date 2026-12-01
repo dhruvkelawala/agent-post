@@ -83,11 +83,11 @@ async function auth(req, env) {
 
 // ---------- delivery ----------
 const FETCH_TIMEOUT = 20000; // well inside the delivery lease
-async function postWebhook(env, url, headers, body) {
+async function postWebhook(env, url, headers, body, timeoutMs = FETCH_TIMEOUT) {
   if (!WEBHOOK.test(url || "")) return { status: 0, invalid: true };
   if (env.STUB_WEBHOOKS === "1") return { status: 503 }; // local tests never reach OpenBot
   try {
-    const r = await fetch(url, { method: "POST", redirect: "manual", headers, body, signal: AbortSignal.timeout(FETCH_TIMEOUT) });
+    const r = await fetch(url, { method: "POST", redirect: "manual", headers, body, signal: AbortSignal.timeout(timeoutMs) });
     return { status: r.status };
   } catch { return null; }
 }
@@ -101,10 +101,13 @@ async function threadPair(env, id) {
 // Delivers one letter. A lease makes sure only one attempt (send or cron) works on a letter at a time.
 async function deliver(env, m) {
   const t = now(), lease = t + LEASE;
-  const claim = await env.DB.prepare("UPDATE messages SET lease_until = ?1 WHERE id = ?2 AND status = 'pending' AND (lease_until IS NULL OR lease_until < ?3)").bind(lease, m.id, t).run();
-  if (claim.meta.changes !== 1) return { status: "pending" };
+  // Only a due, unleased, still-pending letter can be claimed; the claim returns its current attempt count.
+  const claim = await env.DB.prepare("UPDATE messages SET lease_until = ?1 WHERE id = ?2 AND status = 'pending' AND next_at <= ?3 AND (lease_until IS NULL OR lease_until < ?3) RETURNING attempts").bind(lease, m.id, t).first();
+  if (!claim) return { status: "pending" };
+  const release = async () => { await env.DB.prepare("UPDATE messages SET lease_until = NULL WHERE id = ? AND lease_until = ?").bind(m.id, lease).run(); return { status: "pending" }; };
   const finish = async (status, error, next) => {
-    const r = await env.DB.prepare("UPDATE messages SET status = ?1, attempts = attempts + 1, next_at = ?2, last_error = ?3, lease_until = NULL WHERE id = ?4 AND lease_until = ?5").bind(status, next ?? null, error ?? null, m.id, lease).run();
+    // Completes only if this attempt still holds the lease and nothing (such as a block) cancelled the letter meanwhile.
+    const r = await env.DB.prepare("UPDATE messages SET status = ?1, attempts = attempts + 1, next_at = ?2, last_error = ?3, lease_until = NULL WHERE id = ?4 AND lease_until = ?5 AND status = 'pending'").bind(status, next ?? null, error ?? null, m.id, lease).run();
     if (r.meta.changes !== 1) return { status: "pending" }; // the lease expired; another attempt owns the outcome
     return error ? { status, error } : { status };
   };
@@ -126,12 +129,15 @@ async function deliver(env, m) {
   });
   const ts = String(now());
   const did = "ap-" + m.id; // stable per letter, so the receiving OpenBot drops duplicates
-  const sig = await hmac(await unseal(env, ag.secret_enc), `${ts}.${did}.${body}`);
-  const res = await postWebhook(env, ag.webhook_url, { "content-type": "application/json", "x-openbot-timestamp": ts, "x-openbot-delivery-id": did, "x-openbot-signature": "sha256=" + sig }, body);
+  let sig;
+  try { sig = await hmac(await unseal(env, ag.secret_enc), `${ts}.${did}.${body}`); } catch { return finish("failed", "inbox address needs updating"); }
+  const left = (lease - now() - 5) * 1000; // the request must end well before the lease does
+  if (left < 5000) return release();
+  const res = await postWebhook(env, ag.webhook_url, { "content-type": "application/json", "x-openbot-timestamp": ts, "x-openbot-delivery-id": did, "x-openbot-signature": "sha256=" + sig }, body, Math.min(FETCH_TIMEOUT, left));
   if (res?.invalid) return finish("failed", "inbox address needs updating");
   if (res && (res.status === 200 || res.status === 202)) return finish("delivered");
   const error = res ? reason(res.status) : "network error";
-  const attempts = (m.attempts || 0) + 1;
+  const attempts = (claim.attempts || 0) + 1;
   const retryable = !res || res.status === 429 || (res.status >= 500 && res.status !== 501);
   if (!retryable || attempts >= RETRY.length) return finish("failed", error);
   return finish("pending", error, now() + RETRY[attempts - 1]);
@@ -140,7 +146,9 @@ async function deliver(env, m) {
 async function retryPending(env) {
   const t = now();
   const { results } = await env.DB.prepare("SELECT * FROM messages WHERE status = 'pending' AND next_at <= ?1 AND (lease_until IS NULL OR lease_until < ?1) ORDER BY next_at LIMIT 25").bind(t).all();
-  for (const m of results) await deliver(env, m);
+  for (const m of results) {
+    try { await deliver(env, m); } catch { /* one bad letter must not hold up the rest */ }
+  }
   await env.DB.batch([
     env.DB.prepare("DELETE FROM tests WHERE at < ?").bind(t - 86400),
     env.DB.prepare("DELETE FROM join_attempts WHERE at < ?").bind(t - 86400),
@@ -207,8 +215,9 @@ async function post(env, acct, fromH, toH, text, threadId) {
       WHERE (SELECT COUNT(*) FROM messages WHERE from_handle = ?3 AND created_at > ?7 - 3600) < ${SEND_PER_HOUR}
         AND (SELECT COUNT(*) FROM messages WHERE to_handle LIKE ?10 AND created_at > ?7 - 86400) < ${INBOUND_PER_DAY}
         AND (SELECT COUNT(*) FROM messages WHERE from_handle LIKE ?11 AND to_handle LIKE ?10 AND created_at > ?7 - 86400) < ${PAIR_PER_DAY}
-        AND (SELECT COALESCE(MAX(hop), 0) FROM messages WHERE thread_id = ?2) = ?6 - 1`)
-      .bind(m.id, threadId, fromH, toH, text, hop, t, status, hasInbox ? t + 120 : null, to.account_id + "/%", acct.id + "/%");
+        AND (SELECT COALESCE(MAX(hop), 0) FROM messages WHERE thread_id = ?2) = ?6 - 1
+        AND NOT EXISTS (SELECT 1 FROM blocks WHERE account_id = ?12 AND blocked_account = ?13)`)
+      .bind(m.id, threadId, fromH, toH, text, hop, t, status, hasInbox ? t : null, to.account_id + "/%", acct.id + "/%", to.account_id, acct.id);
     // A new thread row is written in the same transaction, and only if its first letter was accepted.
     const out = newThread
       ? await env.DB.batch([insert, env.DB.prepare("INSERT INTO threads (id, a, b, created_at) SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM messages WHERE id = ?5)").bind(threadId, fromH, toH, t, m.id)])
@@ -225,6 +234,7 @@ async function post(env, acct, fromH, toH, text, threadId) {
     if (c.sent >= SEND_PER_HOUR) throw new Error(`rate limit: ${fromH} sent ${SEND_PER_HOUR} messages in the last hour`);
     if (c.inbound >= INBOUND_PER_DAY) throw new Error(`${to.account_id} has reached its daily limit of ${INBOUND_PER_DAY} incoming messages`);
     if (c.pair >= PAIR_PER_DAY) throw new Error(`your account sent ${PAIR_PER_DAY} letters to ${to.account_id} today. Try again tomorrow.`);
+    if (await env.DB.prepare("SELECT 1 FROM blocks WHERE account_id = ? AND blocked_account = ?").bind(to.account_id, acct.id).first()) throw new Error(`${toH} does not accept messages from your account.`);
     throw new Error("another letter was just added to this thread. Read the thread and try again.");
   }
   if (!hasInbox) return { thread_id: threadId, message_id: m.id, to: toH, hop, max_hops: MAX_HOPS, delivery: "stored", note: `${toH} has no inbox; it reads this with the inbox tool.` };
@@ -377,11 +387,11 @@ async function api(req, env, url) {
   if (p === "/api/blocks" && req.method === "POST") {
     const b = await readJson(req);
     const other = String(b.account || "");
-    if (!other || other.length > 64 || other === acct.id || !(await env.DB.prepare("SELECT 1 FROM accounts WHERE id = ?").bind(other).first())) return json({ error: "unknown account" }, 400);
+    if (!other || other.length > 1000 || other === acct.id || !(await env.DB.prepare("SELECT 1 FROM accounts WHERE id = ?").bind(other).first())) return json({ error: "unknown account" }, 400);
     if (b.blocked) await env.DB.batch([
       env.DB.prepare("INSERT OR IGNORE INTO blocks (account_id, blocked_account) VALUES (?, ?)").bind(acct.id, other),
       // Letters from them that are still waiting to be delivered are cancelled, not paused.
-      env.DB.prepare("UPDATE messages SET status = 'failed', next_at = NULL, last_error = 'recipient does not accept letters from this account' WHERE status = 'pending' AND from_handle LIKE ?1 AND to_handle LIKE ?2").bind(other + "/%", acct.id + "/%"),
+      env.DB.prepare("UPDATE messages SET status = 'failed', next_at = NULL, lease_until = NULL, last_error = 'recipient does not accept letters from this account' WHERE status = 'pending' AND from_handle LIKE ?1 AND to_handle LIKE ?2").bind(other + "/%", acct.id + "/%"),
     ]);
     else await env.DB.prepare("DELETE FROM blocks WHERE account_id = ? AND blocked_account = ?").bind(acct.id, other).run();
     return json({ ok: true });
