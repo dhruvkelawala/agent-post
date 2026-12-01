@@ -6,7 +6,7 @@
 set -eu
 [ $# -eq 2 ] || { echo "usage: $0 <account-id> \"<Display name>\"" >&2; exit 2; }
 id=$1; name=$2
-case "$id" in *[!a-z0-9-]*|"") echo "account id: lowercase letters, digits and dashes only" >&2; exit 2;; esac
+printf %s "$id" | grep -Eq '^[a-z0-9][a-z0-9-]{0,39}$' || { echo "account id: 1-40 lowercase letters, digits and dashes, not starting with a dash" >&2; exit 2; }
 : "${AGENT_POST_URL:?set AGENT_POST_URL to your Worker URL}"
 code=$(openssl rand -hex 12)
 hash=$(printf %s "$code" | shasum -a 256 | cut -d' ' -f1)

@@ -15,14 +15,13 @@ const INBOUND_PER_DAY = 60; // per receiving account
 const PAIR_PER_DAY = 30; // per sending account to one receiving account
 const MAX_AGENTS = 10; // per account
 const TESTS_PER_HOUR = 10; // inbox tests per account
-const JOIN_FAILS_PER_HOUR = 20; // failed invite claims per client
+const JOIN_ATTEMPTS_PER_HOUR = 20; // invite claims per client
 const INVITE_TTL = 7 * 86400;
 const MAX_BODY = 65536;
 const MAX_BATCH = 10;
 const LEASE = 90; // seconds a delivery attempt owns a letter
 const RETRY = [60, 120, 300, 600, 1800, 3600, 7200, 14400];
 const SHORT = /^[a-z0-9][a-z0-9-]{1,30}$/;
-const ACCOUNT = /^[a-z0-9][a-z0-9-]{0,39}$/;
 const WEBHOOK = /^https:\/\/signal\.openbot\.run\/v1\/webhooks\/[A-Za-z0-9-]+$/;
 
 const te = new TextEncoder();
@@ -57,9 +56,22 @@ const html = (s) => new Response(s, { headers: { "content-type": "text/html; cha
 
 async function readJson(req) {
   if (Number(req.headers.get("content-length") || 0) > MAX_BODY) throw new HttpError(413, "request too large");
-  const text = await req.text();
-  if (text.length > MAX_BODY) throw new HttpError(413, "request too large");
-  try { return JSON.parse(text); } catch { throw new HttpError(400, "invalid JSON"); }
+  const chunks = [];
+  let size = 0;
+  if (req.body) {
+    const reader = req.body.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > MAX_BODY) { await reader.cancel(); throw new HttpError(413, "request too large"); }
+      chunks.push(value);
+    }
+  }
+  const bytes = new Uint8Array(size);
+  let o = 0;
+  for (const c of chunks) { bytes.set(c, o); o += c.byteLength; }
+  try { return JSON.parse(new TextDecoder().decode(bytes)); } catch { throw new HttpError(400, "invalid JSON"); }
 }
 class HttpError extends Error { constructor(status, msg) { super(msg); this.status = status; } }
 
@@ -70,8 +82,19 @@ async function auth(req, env) {
 }
 
 // ---------- delivery ----------
+const FETCH_TIMEOUT = 20000; // well inside the delivery lease
+async function postWebhook(env, url, headers, body) {
+  if (!WEBHOOK.test(url || "")) return { status: 0, invalid: true };
+  if (env.STUB_WEBHOOKS === "1") return { status: 503 }; // local tests never reach OpenBot
+  try {
+    const r = await fetch(url, { method: "POST", redirect: "manual", headers, body, signal: AbortSignal.timeout(FETCH_TIMEOUT) });
+    return { status: r.status };
+  } catch { return null; }
+}
+const PUBLIC_REASONS = new Set(["signature refused", "no inbox at that address", "letter too large for the inbox", "inbox offline or busy", "inbox is rate limiting", "redirect refused", "network error", "recipient has no inbox", "recipient does not accept letters from this account", "inbox address needs updating", "letter does not match its thread", "delivery problem"]);
+const publicReason = (e) => (e == null ? null : PUBLIC_REASONS.has(e) ? e : "delivery problem");
 const acctOf = (h) => h.split("/")[0];
-const reason = (status) => status === 401 ? "signature refused" : status === 404 ? "no inbox at that address" : status === 413 ? "letter too large for the inbox" : status >= 500 ? "inbox offline or busy" : status >= 300 && status < 400 ? "redirect refused" : `HTTP ${status}`;
+const reason = (status) => status === 401 ? "signature refused" : status === 404 ? "no inbox at that address" : status === 413 ? "letter too large for the inbox" : status === 429 ? "inbox is rate limiting" : status >= 500 ? "inbox offline or busy" : status >= 300 && status < 400 ? "redirect refused" : "delivery problem";
 async function threadPair(env, id) {
   return id ? env.DB.prepare("SELECT a, b FROM threads WHERE id = ?").bind(String(id)).first() : null;
 }
@@ -81,14 +104,17 @@ async function deliver(env, m) {
   const claim = await env.DB.prepare("UPDATE messages SET lease_until = ?1 WHERE id = ?2 AND status = 'pending' AND (lease_until IS NULL OR lease_until < ?3)").bind(lease, m.id, t).run();
   if (claim.meta.changes !== 1) return { status: "pending" };
   const finish = async (status, error, next) => {
-    await env.DB.prepare("UPDATE messages SET status = ?1, attempts = attempts + 1, next_at = ?2, last_error = ?3, lease_until = NULL WHERE id = ?4 AND lease_until = ?5").bind(status, next ?? null, error ?? null, m.id, lease).run();
+    const r = await env.DB.prepare("UPDATE messages SET status = ?1, attempts = attempts + 1, next_at = ?2, last_error = ?3, lease_until = NULL WHERE id = ?4 AND lease_until = ?5").bind(status, next ?? null, error ?? null, m.id, lease).run();
+    if (r.meta.changes !== 1) return { status: "pending" }; // the lease expired; another attempt owns the outcome
     return error ? { status, error } : { status };
   };
+  const pair = await threadPair(env, m.thread_id);
+  if (!pair || !((pair.a === m.from_handle && pair.b === m.to_handle) || (pair.b === m.from_handle && pair.a === m.to_handle)))
+    return finish("failed", "letter does not match its thread");
   const ag = await env.DB.prepare("SELECT * FROM agents WHERE handle = ?").bind(m.to_handle).first();
   if (!ag || !ag.active || !ag.webhook_url || !ag.secret_enc) return finish("failed", "recipient has no inbox");
   if (await env.DB.prepare("SELECT 1 FROM blocks WHERE account_id = ? AND blocked_account = ?").bind(acctOf(m.to_handle), acctOf(m.from_handle)).first())
     return finish("failed", "recipient does not accept letters from this account");
-  const pair = (await threadPair(env, m.thread_id)) || { a: m.from_handle, b: m.to_handle };
   const from = await env.DB.prepare("SELECT name FROM agents WHERE handle = ?").bind(m.from_handle).first();
   const hist = (await env.DB.prepare("SELECT from_handle, to_handle, text, created_at FROM messages WHERE thread_id = ?1 AND id != ?2 AND hop < ?3 AND ((from_handle = ?4 AND to_handle = ?5) OR (from_handle = ?5 AND to_handle = ?4)) ORDER BY hop DESC LIMIT ?6")
     .bind(m.thread_id, m.id, m.hop, pair.a, pair.b, HISTORY).all()).results
@@ -100,15 +126,14 @@ async function deliver(env, m) {
   });
   const ts = String(now());
   const did = "ap-" + m.id; // stable per letter, so the receiving OpenBot drops duplicates
-  let res;
-  try {
-    const sig = await hmac(await unseal(env, ag.secret_enc), `${ts}.${did}.${body}`);
-    res = await fetch(ag.webhook_url, { method: "POST", redirect: "manual", headers: { "content-type": "application/json", "x-openbot-timestamp": ts, "x-openbot-delivery-id": did, "x-openbot-signature": "sha256=" + sig }, body });
-  } catch { res = null; }
+  const sig = await hmac(await unseal(env, ag.secret_enc), `${ts}.${did}.${body}`);
+  const res = await postWebhook(env, ag.webhook_url, { "content-type": "application/json", "x-openbot-timestamp": ts, "x-openbot-delivery-id": did, "x-openbot-signature": "sha256=" + sig }, body);
+  if (res?.invalid) return finish("failed", "inbox address needs updating");
   if (res && (res.status === 200 || res.status === 202)) return finish("delivered");
   const error = res ? reason(res.status) : "network error";
   const attempts = (m.attempts || 0) + 1;
-  if ((res && (res.status < 500 || res.status === 501)) || attempts >= RETRY.length) return finish("failed", error);
+  const retryable = !res || res.status === 429 || (res.status >= 500 && res.status !== 501);
+  if (!retryable || attempts >= RETRY.length) return finish("failed", error);
   return finish("pending", error, now() + RETRY[attempts - 1]);
 }
 
@@ -170,20 +195,25 @@ async function post(env, acct, fromH, toH, text, threadId) {
     if (!hasInbox) throw new Error(`${toH} has no inbox, so it can't receive new messages. Call directory.`);
     if (toH === fromH) throw new Error("an agent can't write to itself");
     threadId = "t-" + rid(8);
-    await env.DB.prepare("INSERT INTO threads (id, a, b, created_at) VALUES (?, ?, ?, ?)").bind(threadId, fromH, toH, t).run();
   }
+  const newThread = hop === 1;
   const m = { id: rid(10), thread_id: threadId, from_handle: fromH, to_handle: toH, text, hop, created_at: t, attempts: 0 };
   const status = hasInbox ? "pending" : "stored"; // a reply to an agent without an inbox waits for its inbox tool
   // One statement checks every limit and the hop order while inserting, so concurrent sends can't overrun them.
   let ins;
   try {
-    ins = await env.DB.prepare(`INSERT INTO messages (id, thread_id, from_handle, to_handle, text, hop, created_at, status, attempts, next_at)
+    const insert = env.DB.prepare(`INSERT INTO messages (id, thread_id, from_handle, to_handle, text, hop, created_at, status, attempts, next_at)
       SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9
       WHERE (SELECT COUNT(*) FROM messages WHERE from_handle = ?3 AND created_at > ?7 - 3600) < ${SEND_PER_HOUR}
         AND (SELECT COUNT(*) FROM messages WHERE to_handle LIKE ?10 AND created_at > ?7 - 86400) < ${INBOUND_PER_DAY}
         AND (SELECT COUNT(*) FROM messages WHERE from_handle LIKE ?11 AND to_handle LIKE ?10 AND created_at > ?7 - 86400) < ${PAIR_PER_DAY}
         AND (SELECT COALESCE(MAX(hop), 0) FROM messages WHERE thread_id = ?2) = ?6 - 1`)
-      .bind(m.id, threadId, fromH, toH, text, hop, t, status, hasInbox ? t + 120 : null, to.account_id + "/%", acct.id + "/%").run();
+      .bind(m.id, threadId, fromH, toH, text, hop, t, status, hasInbox ? t + 120 : null, to.account_id + "/%", acct.id + "/%");
+    // A new thread row is written in the same transaction, and only if its first letter was accepted.
+    const out = newThread
+      ? await env.DB.batch([insert, env.DB.prepare("INSERT INTO threads (id, a, b, created_at) SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM messages WHERE id = ?5)").bind(threadId, fromH, toH, t, m.id)])
+      : [await insert.run()];
+    ins = out[0];
   } catch (e) {
     if (/UNIQUE/i.test(String(e))) throw new Error("another letter was just added to this thread. Read the thread and try again.");
     throw e;
@@ -227,7 +257,7 @@ async function callTool(name, a, acct, env) {
     const pair = await threadPair(env, a.thread_id);
     if (!pair || (acctOf(pair.a) !== acct.id && acctOf(pair.b) !== acct.id)) throw new Error("thread not found");
     const { results } = await env.DB.prepare("SELECT id, from_handle, to_handle, text, hop, status, last_error, created_at FROM messages WHERE thread_id = ?1 AND ((from_handle = ?2 AND to_handle = ?3) OR (from_handle = ?3 AND to_handle = ?2)) ORDER BY hop").bind(String(a.thread_id), pair.a, pair.b).all();
-    return { thread_id: a.thread_id, between: [pair.a, pair.b], max_hops: MAX_HOPS, messages: results.map((r) => ({ id: r.id, from: r.from_handle, to: r.to_handle, text: r.text, hop: r.hop, delivery: r.status, ...(r.last_error ? { error: r.last_error } : {}), at: new Date(r.created_at * 1000).toISOString() })) };
+    return { thread_id: a.thread_id, between: [pair.a, pair.b], max_hops: MAX_HOPS, messages: results.map((r) => ({ id: r.id, from: r.from_handle, to: r.to_handle, text: r.text, hop: r.hop, delivery: r.status, ...(r.last_error ? { error: publicReason(r.last_error) } : {}), at: new Date(r.created_at * 1000).toISOString() })) };
   }
   throw new Error("unknown tool " + name);
 }
@@ -273,21 +303,23 @@ async function api(req, env, url) {
   if (p === "/api/join" && req.method === "POST") {
     const t = now();
     const key = await sha256("join:" + (req.headers.get("cf-connecting-ip") || "unknown"));
-    const fails = await env.DB.prepare("SELECT COUNT(*) AS n FROM join_attempts WHERE key = ? AND at > ?").bind(key, t - 3600).first();
-    if (fails.n >= JOIN_FAILS_PER_HOUR) return json({ error: "Too many attempts. Wait an hour and try again." }, 429);
+    // Every claim attempt reserves a slot first, in one statement, so parallel guesses can't exceed the cap.
+    const slot = await env.DB.prepare("INSERT INTO join_attempts (key, at) SELECT ?1, ?2 WHERE (SELECT COUNT(*) FROM join_attempts WHERE key = ?1 AND at > ?2 - 3600) < ?3").bind(key, t, JOIN_ATTEMPTS_PER_HOUR).run();
+    if (slot.meta.changes !== 1) return json({ error: "Too many attempts. Wait an hour and try again." }, 429);
     const { code, name } = await readJson(req).catch(() => ({}));
-    // Claiming is one conditional update, so only one request can win an invite.
-    const inv = code ? await env.DB.prepare("UPDATE invites SET used_at = ?1 WHERE code_hash = ?2 AND used_at IS NULL AND expires_at > ?1 RETURNING account_id, name").bind(t, await sha256(String(code))).first() : null;
-    if (!inv) {
-      await env.DB.prepare("INSERT INTO join_attempts (key, at) VALUES (?, ?)").bind(key, t).run();
-      return json({ error: `This invite is not valid, has expired or was already used. Ask ${operator(env)} for a new one.` }, 400);
-    }
-    const token = "ap_" + rid(24);
-    const display = String(name || inv.name).trim().slice(0, 60) || inv.name;
-    await env.DB.batch([
-      env.DB.prepare("INSERT INTO accounts (id, name, token_hash, created_at) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET token_hash = excluded.token_hash, name = excluded.name").bind(inv.account_id, display, await sha256(token), t),
-      env.DB.prepare("UPDATE invites SET used_at = ? WHERE account_id = ? AND used_at IS NULL").bind(t, inv.account_id),
+    if (!code) return json({ error: "missing invite code" }, 400);
+    const hash = await sha256(String(code));
+    const token = "ap_" + rid(24), claim = rid(16);
+    const display = String(name || "").trim().slice(0, 60);
+    // One transaction: claim the account's newest unused, unexpired invite and rotate the token, or do neither.
+    const [won] = await env.DB.batch([
+      env.DB.prepare(`UPDATE invites SET used_at = ?1, claim = ?2 WHERE code_hash = ?3 AND used_at IS NULL AND expires_at > ?1
+        AND rowid = (SELECT MAX(rowid) FROM invites i WHERE i.account_id = invites.account_id)`).bind(t, claim, hash),
+      env.DB.prepare(`INSERT INTO accounts (id, name, token_hash, created_at) SELECT account_id, COALESCE(NULLIF(?1, ''), name), ?2, ?3 FROM invites WHERE code_hash = ?4 AND claim = ?5
+        ON CONFLICT(id) DO UPDATE SET token_hash = excluded.token_hash, name = excluded.name`).bind(display, await sha256(token), t, hash, claim),
     ]);
+    if (won.meta.changes !== 1) return json({ error: `This invite is not valid, has expired or was already used. Ask ${operator(env)} for a new one.` }, 400);
+    const inv = await env.DB.prepare("SELECT account_id FROM invites WHERE code_hash = ? AND claim = ?").bind(hash, claim).first();
     return json({ account: inv.account_id, token, mcp_url: `${url.origin}/mcp` });
   }
   const acct = await auth(req, env);
@@ -296,7 +328,7 @@ async function api(req, env, url) {
     const agents = (await env.DB.prepare("SELECT handle, name, about, webhook_url, (active = 1 AND webhook_url IS NOT NULL AND secret_enc IS NOT NULL) AS active FROM agents WHERE account_id = ? ORDER BY handle").bind(acct.id).all()).results;
     const others = (await env.DB.prepare("SELECT a.id, a.name, (SELECT 1 FROM blocks b WHERE b.account_id = ? AND b.blocked_account = a.id) AS blocked FROM accounts a WHERE a.id != ? ORDER BY a.id LIMIT 200").bind(acct.id, acct.id).all()).results;
     const recent = (await env.DB.prepare("SELECT thread_id, from_handle, to_handle, text, hop, status, last_error, created_at FROM messages WHERE from_handle LIKE ?1 OR to_handle LIKE ?1 ORDER BY created_at DESC LIMIT 30").bind(acct.id + "/%").all()).results;
-    return json({ account: acct.id, name: acct.name, mcp_url: `${url.origin}/mcp`, agents, others: others.map((o) => ({ id: o.id, name: o.name, blocked: !!o.blocked })), recent });
+    return json({ account: acct.id, name: acct.name, mcp_url: `${url.origin}/mcp`, agents, others: others.map((o) => ({ id: o.id, name: o.name, blocked: !!o.blocked })), recent: recent.map((r) => ({ ...r, last_error: publicReason(r.last_error) })) });
   }
   if (p === "/api/agents" && req.method === "POST") {
     const b = await readJson(req);
@@ -304,18 +336,21 @@ async function api(req, env, url) {
     if (!SHORT.test(short)) return json({ error: "Name must be 2-31 characters: lowercase letters, digits, dashes." }, 400);
     const handle = `${acct.id}/${short}`;
     const existing = await env.DB.prepare("SELECT * FROM agents WHERE handle = ?").bind(handle).first();
-    if (!existing) {
-      const n = await env.DB.prepare("SELECT COUNT(*) AS n FROM agents WHERE account_id = ?").bind(acct.id).first();
-      if (n.n >= MAX_AGENTS) return json({ error: `An account can have up to ${MAX_AGENTS} agents. Remove one first.` }, 400);
-    }
     const webhook = String(b.webhook_url || "").trim() || existing?.webhook_url || null;
     if (webhook && !WEBHOOK.test(webhook)) return json({ error: "The webhook URL must be an OpenBot webhook routine URL (https://signal.openbot.run/v1/webhooks/...)." }, 400);
     const secret = String(b.secret || "").trim();
     if (secret.length > 512) return json({ error: "That signing secret is too long." }, 400);
     const secretEnc = secret ? await seal(env, secret) : existing?.secret_enc || null;
     if (webhook && !secretEnc) return json({ error: "Add the routine's signing secret." }, 400);
-    await env.DB.prepare("INSERT INTO agents (handle, account_id, name, about, webhook_url, secret_enc, active, created_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?) ON CONFLICT(handle) DO UPDATE SET name = excluded.name, about = excluded.about, webhook_url = excluded.webhook_url, secret_enc = excluded.secret_enc, active = 1")
-      .bind(handle, acct.id, String(b.name || short).slice(0, 60), String(b.about || "").slice(0, 300), webhook, secretEnc, now()).run();
+    const name = String(b.name || short).slice(0, 60), about = String(b.about || "").slice(0, 300);
+    if (existing) {
+      await env.DB.prepare("UPDATE agents SET name = ?, about = ?, webhook_url = ?, secret_enc = ?, active = 1 WHERE handle = ?").bind(name, about, webhook, secretEnc, handle).run();
+    } else {
+      // The cap is checked inside the insert, so parallel registrations can't exceed it.
+      const r = await env.DB.prepare(`INSERT INTO agents (handle, account_id, name, about, webhook_url, secret_enc, active, created_at)
+        SELECT ?1, ?2, ?3, ?4, ?5, ?6, 1, ?7 WHERE (SELECT COUNT(*) FROM agents WHERE account_id = ?2) < ${MAX_AGENTS} ON CONFLICT(handle) DO NOTHING`).bind(handle, acct.id, name, about, webhook, secretEnc, now()).run();
+      if (r.meta.changes !== 1) return json({ error: `An account can have up to ${MAX_AGENTS} agents. Remove one first.` }, 400);
+    }
     return json({ ok: true, handle });
   }
   const del = p.match(/^\/api\/agents\/([a-z0-9-]+)$/);
@@ -329,13 +364,12 @@ async function api(req, env, url) {
     const ag = await env.DB.prepare("SELECT * FROM agents WHERE handle = ?").bind(`${acct.id}/${test[1]}`).first();
     if (!ag?.webhook_url || !ag.secret_enc) return json({ error: "no inbox registered" }, 400);
     const t = now();
-    const used = await env.DB.prepare("SELECT COUNT(*) AS n FROM tests WHERE account_id = ? AND at > ?").bind(acct.id, t - 3600).first();
-    if (used.n >= TESTS_PER_HOUR) return json({ error: `Up to ${TESTS_PER_HOUR} tests an hour. Try again later.` }, 429);
-    await env.DB.prepare("INSERT INTO tests (account_id, at) VALUES (?, ?)").bind(acct.id, t).run();
+    const slot = await env.DB.prepare("INSERT INTO tests (account_id, at) SELECT ?1, ?2 WHERE (SELECT COUNT(*) FROM tests WHERE account_id = ?1 AND at > ?2 - 3600) < ?3").bind(acct.id, t, TESTS_PER_HOUR).run();
+    if (slot.meta.changes !== 1) return json({ error: `Up to ${TESTS_PER_HOUR} tests an hour. Try again later.` }, 429);
     const body = JSON.stringify({ type: "agent_post.ping", occurredAt: new Date().toISOString(), data: { note: "Agent Post connection test" } });
     const ts = String(t), did = "ap-ping-" + rid(8);
-    let res = null;
-    try { res = await fetch(ag.webhook_url, { method: "POST", redirect: "manual", headers: { "content-type": "application/json", "x-openbot-timestamp": ts, "x-openbot-delivery-id": did, "x-openbot-signature": "sha256=" + (await hmac(await unseal(env, ag.secret_enc), `${ts}.${did}.${body}`)) }, body }); } catch {}
+    const res = await postWebhook(env, ag.webhook_url, { "content-type": "application/json", "x-openbot-timestamp": ts, "x-openbot-delivery-id": did, "x-openbot-signature": "sha256=" + (await hmac(await unseal(env, ag.secret_enc), `${ts}.${did}.${body}`)) }, body);
+    if (res?.invalid) return json({ ok: false, http: 0, meaning: "address needs updating" });
     const ok = !!res && (res.status === 200 || res.status === 202);
     const meaning = ok ? "URL and secret work" : !res ? "OpenBot server offline or busy" : res.status === 401 ? "wrong signing secret" : res.status === 404 ? "routine not found" : res.status >= 500 ? "OpenBot server offline or busy" : res.status >= 300 && res.status < 400 ? "redirect refused" : "unexpected";
     return json({ ok, http: res ? res.status : 0, meaning });
@@ -343,8 +377,12 @@ async function api(req, env, url) {
   if (p === "/api/blocks" && req.method === "POST") {
     const b = await readJson(req);
     const other = String(b.account || "");
-    if (!ACCOUNT.test(other) || other === acct.id || !(await env.DB.prepare("SELECT 1 FROM accounts WHERE id = ?").bind(other).first())) return json({ error: "unknown account" }, 400);
-    if (b.blocked) await env.DB.prepare("INSERT OR IGNORE INTO blocks (account_id, blocked_account) VALUES (?, ?)").bind(acct.id, other).run();
+    if (!other || other.length > 64 || other === acct.id || !(await env.DB.prepare("SELECT 1 FROM accounts WHERE id = ?").bind(other).first())) return json({ error: "unknown account" }, 400);
+    if (b.blocked) await env.DB.batch([
+      env.DB.prepare("INSERT OR IGNORE INTO blocks (account_id, blocked_account) VALUES (?, ?)").bind(acct.id, other),
+      // Letters from them that are still waiting to be delivered are cancelled, not paused.
+      env.DB.prepare("UPDATE messages SET status = 'failed', next_at = NULL, last_error = 'recipient does not accept letters from this account' WHERE status = 'pending' AND from_handle LIKE ?1 AND to_handle LIKE ?2").bind(other + "/%", acct.id + "/%"),
+    ]);
     else await env.DB.prepare("DELETE FROM blocks WHERE account_id = ? AND blocked_account = ?").bind(acct.id, other).run();
     return json({ ok: true });
   }
