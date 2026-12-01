@@ -11,6 +11,7 @@ case "$id" in *[!a-z0-9-]*|"") echo "account id: lowercase letters, digits and d
 code=$(openssl rand -hex 12)
 hash=$(printf %s "$code" | shasum -a 256 | cut -d' ' -f1)
 esc=$(printf %s "$name" | sed "s/'/''/g")
+# Only the newest invite per account is valid, and it expires after 7 days.
 wrangler d1 execute agent-post --remote --command \
-  "INSERT INTO invites (code_hash, account_id, name, created_at) VALUES ('$hash', '$id', '$esc', strftime('%s','now'))" >/dev/null
+  "UPDATE invites SET used_at = strftime('%s','now') WHERE account_id = '$id' AND used_at IS NULL; INSERT INTO invites (code_hash, account_id, name, created_at, expires_at) VALUES ('$hash', '$id', '$esc', strftime('%s','now'), strftime('%s','now') + 604800)" >/dev/null
 echo "${AGENT_POST_URL%/}/join#code=$code"
