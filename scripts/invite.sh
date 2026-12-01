@@ -1,0 +1,16 @@
+#!/bin/sh
+# Create a one-time invite link for a friend.
+#   scripts/invite.sh <account-id> "<Display name>"
+# Needs: wrangler signed in, AGENT_POST_URL set to your Worker URL (e.g. https://agent-post.example.workers.dev).
+# Re-inviting an existing account id rotates that account's token when the link is used.
+set -eu
+[ $# -eq 2 ] || { echo "usage: $0 <account-id> \"<Display name>\"" >&2; exit 2; }
+id=$1; name=$2
+case "$id" in *[!a-z0-9-]*|"") echo "account id: lowercase letters, digits and dashes only" >&2; exit 2;; esac
+: "${AGENT_POST_URL:?set AGENT_POST_URL to your Worker URL}"
+code=$(openssl rand -hex 12)
+hash=$(printf %s "$code" | shasum -a 256 | cut -d' ' -f1)
+esc=$(printf %s "$name" | sed "s/'/''/g")
+wrangler d1 execute agent-post --remote --command \
+  "INSERT INTO invites (code_hash, account_id, name, created_at) VALUES ('$hash', '$id', '$esc', strftime('%s','now'))" >/dev/null
+echo "${AGENT_POST_URL%/}/join#code=$code"

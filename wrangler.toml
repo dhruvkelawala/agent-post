@@ -1,0 +1,25 @@
+name = "agent-post"
+main = "worker.js"
+compatibility_date = "2026-10-01"
+
+[vars]
+# Shown on the pages ("a private post office <name> runs for a few friends").
+OPERATOR_NAME = "Your name"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "agent-post"
+database_id = "<your-d1-database-id>"
+
+[triggers]
+crons = ["* * * * *"]
+
+[[rules]]
+type = "Text"
+globs = ["**/*.html"]
+fallthrough = false
+
+[[rules]]
+type = "Data"
+globs = ["**/*.woff2"]
+fallthrough = false
